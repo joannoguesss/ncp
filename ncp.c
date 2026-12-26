@@ -17,18 +17,20 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#define VERSION "1.0"
+#define VERSION "1.1"
 #ifndef CA_BUNDLE
 #define CA_BUNDLE "/etc/pki/tls/certs/ca-bundle.crt" /* created by make-ca */
 #endif
 #define MAX_REDIRECTS 10
 #define BUF_SIZE 16384
+#define TIMEOUT 30 /* seconds without a byte before giving up */
 #define BAR_WIDTH 30
 
 struct url {
@@ -153,8 +155,15 @@ static void default_name(const char *path, char *out, size_t n)
 		snprintf(out, n, "%.*s", (int)(end - start), start);
 }
 
+/* A send or receive on the socket ran into TIMEOUT. */
+static int timed_out(void)
+{
+	return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS;
+}
+
 static void conn_open(struct conn *c, const struct url *u)
 {
+	const struct timeval tv = { TIMEOUT, 0 };
 	static int warned;
 	struct addrinfo hints, *res, *ai;
 	int err;
@@ -170,6 +179,9 @@ static void conn_open(struct conn *c, const struct url *u)
 		c->fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
 		if (c->fd < 0)
 			continue;
+		/* On Linux the send timeout covers connect() as well. */
+		setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+		setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 		if (connect(c->fd, ai->ai_addr, ai->ai_addrlen) == 0)
 			break;
 		close(c->fd);
@@ -206,7 +218,10 @@ static void conn_open(struct conn *c, const struct url *u)
 	SSL_set_fd(c->ssl, c->fd);
 	SSL_set_tlsext_host_name(c->ssl, u->host); /* SNI */
 	SSL_set1_host(c->ssl, u->host);            /* check the certificate name */
+	errno = 0;
 	if (SSL_connect(c->ssl) != 1) {
+		if (timed_out())
+			die("%s: no answer in %d seconds", u->host, TIMEOUT);
 		ERR_print_errors_fp(stderr);
 		die("%s: TLS handshake failed", u->host);
 	}
@@ -226,7 +241,10 @@ static void conn_write(struct conn *c, const char *s, size_t n)
 	ssize_t w;
 
 	while (n > 0) {
+		errno = 0;
 		w = c->ssl ? SSL_write(c->ssl, s, (int)n) : write(c->fd, s, n);
+		if (w <= 0 && timed_out())
+			die("server stopped answering for %d seconds", TIMEOUT);
 		if (w <= 0)
 			die("write to server failed");
 		s += w;
@@ -240,10 +258,13 @@ static size_t conn_fill(struct conn *c)
 	int r, e;
 	ssize_t n;
 
+	errno = 0;
 	if (c->ssl) {
 		r = SSL_read(c->ssl, c->buf, sizeof c->buf);
 		if (r <= 0) {
 			e = SSL_get_error(c->ssl, r);
+			if (e == SSL_ERROR_WANT_READ || timed_out())
+				die("no data for %d seconds, run again with -c to resume", TIMEOUT);
 			if (e != SSL_ERROR_ZERO_RETURN)
 				die("TLS read failed");
 			r = 0;
@@ -251,6 +272,8 @@ static size_t conn_fill(struct conn *c)
 		n = r;
 	} else {
 		n = read(c->fd, c->buf, sizeof c->buf);
+		if (n < 0 && timed_out())
+			die("no data for %d seconds, run again with -c to resume", TIMEOUT);
 		if (n < 0)
 			die("read failed: %s", strerror(errno));
 	}

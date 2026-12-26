@@ -10,6 +10,7 @@ I wrote it while building **Linux From Scratch 12.4**. A fresh LFS system has Op
 - Follows redirects (up to 10)
 - Chunked transfers
 - Resume a partial download with `-c`
+- Gives up when a server sends nothing for 30 seconds
 - Progress bar with speed, only when writing to a terminal
 - Quiet mode with `-q`
 - Certificate and hostname verification once `make-ca` is installed
